@@ -17,6 +17,150 @@
 
 namespace SprintIDE {
 
+struct PylspLaunch {
+    QString     command;        // 要执行的程序（python 或 pylsp 脚本）
+    QStringList arguments;      // 传给 python 的参数（直执 pylsp 时为空）
+    bool        valid = false;
+};
+
+// 若传入的是目录（例如 PYTHON_HOME=/usr/local/bin），自动找其下的 python
+static QString normalizePythonInterpreter(const QString &raw)
+{
+    if (raw.isEmpty()) {
+        return QStringLiteral("python3");
+    }
+
+    QFileInfo fi(raw);
+    if (fi.isFile() && fi.isExecutable()) {
+        return raw;                                 // 已经是可执行文件
+    }
+
+    if (fi.isDir()) {
+        static const QStringList candidates = {
+            "python3", "python",
+            "python3.14", "python3.13", "python3.12",
+            "python3.11", "python3.10", "python3.9"
+        };
+        for (const QString &n : candidates) {
+            const QString cand = fi.absoluteFilePath() + "/" + n;
+            QFileInfo cf(cand);
+            if (cf.isFile() && cf.isExecutable()) {
+                return cand;
+            }
+        }
+        // 目录里没有任何 python，返回原值，让下游报"解释器不可用"
+        return raw;
+    }
+
+    // 命令名（如 "python3"），交给 QProcess 走 PATH
+    return raw;
+}
+
+// 探测 <interpreter> -c "import pylsp" 是否成功
+static bool canRunPylspModule(const QString &interpreter)
+{
+    QProcess p;
+    p.setProgram(interpreter);
+    p.setArguments({"-c", "import pylsp"});
+    p.setProcessChannelMode(QProcess::MergedChannels);
+    p.start();
+    if (!p.waitForStarted(2000)) {
+        return false;
+    }
+    if (!p.waitForFinished(3000)) {
+        p.kill();
+        p.waitForFinished(500);
+        return false;
+    }
+    return p.exitCode() == 0;
+}
+
+// 查询解释器的 scripts 目录（venv/bin、~/.local/bin、/usr/local/bin 等）
+static QString queryScriptsDir(const QString &interpreter)
+{
+    QProcess p;
+    p.setProgram(interpreter);
+    p.setArguments({"-c",
+        "import sysconfig; print(sysconfig.get_path('scripts'))"});
+    p.start();
+    if (!p.waitForStarted(2000)) {
+        return QString();
+    }
+    if (!p.waitForFinished(2000)) {
+        p.kill();
+        p.waitForFinished(500);
+        return QString();
+    }
+    if (p.exitCode() != 0) {
+        return QString();
+    }
+    return QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
+}
+
+// 多级解析 pylsp 启动方式
+static PylspLaunch resolvePylspLaunch(const QString &interpreterRaw)
+{
+    PylspLaunch r;
+
+    const QString interpreter = normalizePythonInterpreter(interpreterRaw);
+    QFileInfo pyFi(interpreter);
+    if (!pyFi.isFile() || !pyFi.isExecutable()) {
+        qWarning() << "[LSP Manager] Python 解释器不可用:" << interpreter;
+        return r;
+    }
+
+    // 1) -m pylsp 检测
+    if (canRunPylspModule(interpreter)) {
+        r.command   = interpreter;
+        r.arguments = {"-m", "pylsp"};
+        r.valid     = true;
+        qDebug() << "[LSP Manager] pylsp: 用" << interpreter << "-m pylsp";
+        return r;
+    }
+
+    // 2) 同目录的 pylsp 脚本（★ 之前缺失的关键路径）
+    const QString sibling = pyFi.absolutePath() + "/pylsp";
+    QFileInfo sibFi(sibling);
+    if (sibFi.isFile() && sibFi.isExecutable()) {
+        r.command   = sibling;
+        r.arguments = {};
+        r.valid     = true;
+        qDebug() << "[LSP Manager] pylsp: 用同目录脚本" << sibling;
+        return r;
+    }
+
+    // 3) 解释器的 scripts 目录
+    const QString scriptsDir = queryScriptsDir(interpreter);
+    if (!scriptsDir.isEmpty()) {
+        const QString scriptsPylsp = scriptsDir + "/pylsp";
+        QFileInfo spFi(scriptsPylsp);
+        if (spFi.isFile() && spFi.isExecutable()) {
+            r.command   = scriptsPylsp;
+            r.arguments = {};
+            r.valid     = true;
+            qDebug() << "[LSP Manager] pylsp: 用 scripts 目录" << scriptsPylsp;
+            return r;
+        }
+    }
+
+    // 4) PATH 中的 pylsp
+    const QString pathPylsp = QStandardPaths::findExecutable("pylsp");
+    if (!pathPylsp.isEmpty()) {
+        r.command   = pathPylsp;
+        r.arguments = {};
+        r.valid     = true;
+        qDebug() << "[LSP Manager] pylsp: 用 PATH 中的" << pathPylsp;
+        return r;
+    }
+
+    qWarning() << "[LSP Manager] pylsp 未找到。已尝试:"
+               << interpreter << "-c 'import pylsp'"
+               << "|" << sibling
+               << "|" << (scriptsDir.isEmpty() ? "<scripts unknown>" : scriptsDir + "/pylsp")
+               << "| PATH";
+    return r;
+}
+
 // 构造函数
 LSPManager::LSPManager(QObject *parent)
     : QObject(parent)
@@ -623,16 +767,41 @@ LSPClient* LSPManager::getClientForFile(const QString &filePath,
     }
 
     // ========== Python 特殊处理 ==========
-    if (lang.id == "python") {
-        // 如果是 pylsp，确保已安装
-        if (config.serverName == "pylsp") {
-            auto model = ProjectManager::instance()->pythonProjectModel();
-            QString interpreter = model ? model->interpreterPath() : "python3";
-            if (!PythonDependencyManager::ensurePylsp(interpreter)) {
-                emit clientError(lang.id, "无法安装 pylsp，请手动安装: pip install python-lsp-server");
-                return nullptr;
-            }
+    if (lang.id == "python" && config.serverName == "pylsp") {
+        auto model = ProjectManager::instance()->pythonProjectModel();
+        const QString interpreterRaw = model
+            ? model->interpreterPath()
+            : QStringLiteral("python3");
+
+        const PylspLaunch launch = resolvePylspLaunch(interpreterRaw);
+        if (!launch.valid) {
+            const QString interpreter = normalizePythonInterpreter(interpreterRaw);
+            const QString pyDir = QFileInfo(interpreter).absolutePath();
+            emit clientError(lang.id,
+                QStringLiteral(
+                    "未找到可用的 pylsp。\n"
+                    "\n"
+                    "已尝试：\n"
+                    "  1) %1 -c \"import pylsp\"\n"
+                    "  2) %2/pylsp\n"
+                    "  3) <interpreter 的 sysconfig scripts>/pylsp\n"
+                    "  4) PATH 中的 pylsp\n"
+                    "\n"
+                    "修复方式（任选一）：\n"
+                    "  • 在解释器里装 pylsp：%1 -m pip install python-lsp-server\n"
+                    "  • 把 PYTHON_HOME 改为【解释器路径】（如 /usr/local/bin/python3），\n"
+                    "    不是目录（如 /usr/local/bin），并确保同目录存在 pylsp。\n"
+                    "\n"
+                    "当前 PYTHON_HOME = %3")
+                    .arg(interpreter, pyDir, interpreterRaw));
+            return nullptr;
         }
+
+        // 把解析出的启动方式写入 config，下面的 Python 设置段直接使用
+        config.command   = launch.command;
+        config.arguments = launch.arguments;
+        qDebug() << "[LSP Manager] pylsp 启动方式:"
+                 << config.command << config.arguments;
     }
 
     // 查找服务器可执行文件（仅对非 Python 或 pyright 全局模式）
@@ -696,9 +865,10 @@ LSPClient* LSPManager::getClientForFile(const QString &filePath,
         auto model = ProjectManager::instance()->pythonProjectModel();
 
         if (config.serverName == "pylsp") {
-            QString interpreter = model ? model->interpreterPath() : "python3";
-            client->setCustomCommand(interpreter);
-            client->setCustomArguments({"-m", "pylsp"});
+            //  直接用上面 resolvePylspLaunch 算好的启动方式，
+            //  不再把 interpreter 硬塞进 customCommand。
+            client->setCustomCommand(config.command);
+            client->setCustomArguments(config.arguments);
         } else if (config.command == "npx") {
             client->setCustomCommand("npx");
             client->setCustomArguments({"pyright-langserver", "--stdio"});
